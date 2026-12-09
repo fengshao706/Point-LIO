@@ -9,6 +9,8 @@
 #include <pcl/io/pcd_io.h>
 #include <tf/transform_datatypes.h>
 #include <tf/transform_broadcaster.h>
+#include <std_srvs/Trigger.h>
+#include <atomic>
 #include "li_initialization.h"
 #include <malloc.h>
 // #include <cv_bridge/cv_bridge.h>
@@ -30,7 +32,8 @@ bool init_map = false, flg_first_scan = true;
 // Time Log Variables
 double match_time = 0, solve_time = 0, propag_time = 0, update_time = 0;
 
-bool  flg_reset = false, flg_exit = false;
+std::atomic<bool> flg_reset{false};
+bool flg_exit = false;
 
 //surf feature in map
 PointCloudXYZI::Ptr feats_undistort(new PointCloudXYZI());
@@ -313,10 +316,20 @@ void publish_path(const ros::Publisher pubPath)
     }
 }        
 
+bool resetPointLioCallback(std_srvs::Trigger::Request&, std_srvs::Trigger::Response& response)
+{
+    flg_reset = true;
+    response.success = true;
+    response.message = "Point-LIO reset requested";
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     ros::init(argc, argv, "laserMapping");
     ros::NodeHandle nh("~");
+    ros::NodeHandle nh_pub;
+    ros::ServiceServer reset_server = nh_pub.advertiseService("/pointlio/reset", resetPointLioCallback);
     ros::AsyncSpinner spinner(0);
     spinner.start();
     readParameters(nh);
