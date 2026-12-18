@@ -33,7 +33,8 @@ void ImuProcess::Reset()
   imu_need_init_    = true;
   init_iter_num     = 1;
   after_imu_init_   = false;
-  
+  b_first_frame_    = true;
+
   time_last_scan = 0.0;
 }
 

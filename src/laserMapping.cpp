@@ -11,6 +11,14 @@
 #include <tf/transform_broadcaster.h>
 #include <std_srvs/Trigger.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <vector>
+
 #include "li_initialization.h"
 #include <malloc.h>
 // #include <cv_bridge/cv_bridge.h>
@@ -33,6 +41,10 @@ bool init_map = false, flg_first_scan = true;
 double match_time = 0, solve_time = 0, propag_time = 0, update_time = 0;
 
 std::atomic<bool> flg_reset{false};
+std::atomic<std::uint64_t> reset_request_id{0};
+std::atomic<std::uint64_t> reset_applied_id{0};
+std::mutex reset_mutex;
+std::condition_variable reset_cv;
 bool flg_exit = false;
 
 //surf feature in map
@@ -318,9 +330,13 @@ void publish_path(const ros::Publisher pubPath)
 
 bool resetPointLioCallback(std_srvs::Trigger::Request&, std_srvs::Trigger::Response& response)
 {
-    flg_reset = true;
-    response.success = true;
-    response.message = "Point-LIO reset requested";
+    const std::uint64_t request_id = reset_request_id.fetch_add(1) + 1;
+    flg_reset.store(true);
+    std::unique_lock<std::mutex> lock(reset_mutex);
+    const bool applied = reset_cv.wait_for(lock, std::chrono::seconds(2),
+                                           [request_id]() { return reset_applied_id.load() >= request_id; });
+    response.success = applied;
+    response.message = applied ? "Point-LIO reset executed" : "Point-LIO reset not executed";
     return true;
 }
 
@@ -404,42 +420,107 @@ int main(int argc, char** argv)
     // ros::Publisher plane_pub = nh.advertise<visualization_msgs::Marker>
             // ("/planner_normal", 1000);
 //------------------------------------------------------------------------------------------------------
+    auto resetPointLioState = [&]()
+    {
+        state_input input_state;
+        input_state.pos.setZero();
+        input_state.rot = SO3();
+        input_state.offset_R_L_I = Lidar_R_wrt_IMU;
+        input_state.offset_T_L_I = Lidar_T_wrt_IMU;
+        input_state.vel.setZero();
+        input_state.bg.setZero();
+        input_state.ba.setZero();
+        input_state.gravity << VEC_FROM_ARRAY(gravity);
+
+        state_output output_state;
+        output_state.pos.setZero();
+        output_state.rot = SO3();
+        output_state.offset_R_L_I = Lidar_R_wrt_IMU;
+        output_state.offset_T_L_I = Lidar_T_wrt_IMU;
+        output_state.vel.setZero();
+        output_state.omg.setZero();
+        output_state.acc.setZero();
+        output_state.gravity << VEC_FROM_ARRAY(gravity);
+        output_state.bg.setZero();
+        output_state.ba.setZero();
+
+        state_in = input_state;
+        state_out = output_state;
+        kf_input.change_x(input_state);
+        kf_output.change_x(output_state);
+        kf_input.change_P(P_init);
+        kf_output.change_P(P_init_output);
+        p_imu->Reset();
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_buffer);
+            lidar_buffer.clear();
+            time_buffer.clear();
+            imu_deque.clear();
+        }
+        Measures.lidar_beg_time = 0.0;
+        Measures.lidar_last_time = 0.0;
+        Measures.lidar.reset(new PointCloudXYZI());
+        Measures.imu.clear();
+
+        feats_undistort.reset(new PointCloudXYZI());
+        feats_down_body_space.reset(new PointCloudXYZI());
+        init_feats_world.reset(new PointCloudXYZI());
+        depth_feats_world.clear();
+        pcl_wait_save->clear();
+        path.poses.clear();
+        ivox_.reset(new IVoxType(ivox_options_));
+
+        flg_first_scan = true;
+        is_first_frame = true;
+        init_map = false;
+        lidar_pushed = false;
+        imu_pushed = false;
+        scan_count = 0;
+        frame_ct = 0;
+        wait_num = 0;
+        frame_num = 0;
+        aver_time_consu = 0;
+        aver_time_icp = 0;
+        aver_time_match = 0;
+        aver_time_incre = 0;
+        aver_time_solve = 0;
+        aver_time_propag = 0;
+
+        lidar_end_time = 0.0;
+        first_lidar_time = 0.0;
+        first_imu_time = 0.0;
+        time_con = 0.0;
+        time_current = 0.0;
+        time_update_last = 0.0;
+        time_predict_last_const = 0.0;
+        t_last = 0.0;
+    };
+
     signal(SIGINT, SigHandle);
     ros::Rate loop_rate(500);
     bool status = ros::ok();
     while (status)
     {
         if (flg_exit) break;
-        ros::spinOnce();
-        if(sync_packages(Measures)) 
+        if (flg_reset.load())
         {
-            if (flg_reset)
+            const std::uint64_t applied = reset_request_id.load();
+            resetPointLioState();
+            flg_reset.store(false);
+            if (reset_request_id.load() != applied)
             {
-                ROS_WARN("reset when rosbag play back");
-                p_imu->Reset();
-                feats_undistort.reset(new PointCloudXYZI());
-                if (use_imu_as_input)
-                {
-                    // state_in = kf_input.get_x();
-                    state_in = state_input();
-                    kf_input.change_P(P_init);
-                }
-                else
-                {
-                    // state_out = kf_output.get_x();
-                    state_out = state_output();
-                    kf_output.change_P(P_init_output);
-                }
-                flg_first_scan = true;
-                is_first_frame = true;
-                flg_reset = false;
-                init_map = false;
-                
-                {
-                    ivox_.reset(new IVoxType(ivox_options_));
-                }
+                flg_reset.store(true);
             }
-
+            {
+                std::lock_guard<std::mutex> lock(reset_mutex);
+                reset_applied_id.store(applied);
+            }
+            reset_cv.notify_all();
+            continue;
+        }
+        if(sync_packages(Measures))
+        {
             if (flg_first_scan)
             {
                 first_lidar_time = Measures.lidar_beg_time;
