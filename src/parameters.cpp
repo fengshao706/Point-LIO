@@ -30,6 +30,9 @@ int    lidar_type, pcd_save_interval;
 std::vector<double> gravity_init, gravity;
 bool   runtime_pos_log, pcd_save_en, path_en, extrinsic_est_en = true;
 bool   scan_pub_en, scan_body_pub_en;
+bool   dense_cloud_pub_en = false;
+std::string dense_cloud_topic = "/cloud_registered_dense";
+int    dense_cloud_queue_size = 5;
 shared_ptr<Preprocess> p_pre;
 shared_ptr<ImuProcess> p_imu;
 double time_update_last = 0.0, time_current = 0.0, time_predict_last_const = 0.0, t_last = 0.0;
@@ -97,6 +100,14 @@ void readParameters(ros::NodeHandle &nh)
   nh.param<bool>("publish/path_en",path_en, true);
   nh.param<bool>("publish/scan_publish_en",scan_pub_en,1);
   nh.param<bool>("publish/scan_bodyframe_pub_en",scan_body_pub_en,1);
+  nh.param<bool>("publish/dense_cloud_pub_en", dense_cloud_pub_en, false);
+  nh.param<std::string>("publish/dense_cloud_topic", dense_cloud_topic, "/cloud_registered_dense");
+  nh.param<int>("publish/dense_cloud_queue_size", dense_cloud_queue_size, 5);
+  if (dense_cloud_queue_size < 1) dense_cloud_queue_size = 1;
+  if (dense_cloud_pub_en && cut_frame)
+  {
+      ROS_WARN("dense_cloud_pub_en is ignored when common/cut_frame is true");
+  }
   nh.param<bool>("runtime_pos_log_enable", runtime_pos_log, 0);
   nh.param<bool>("pcd_save/pcd_save_en", pcd_save_en, false);
   nh.param<int>("pcd_save/interval", pcd_save_interval, -1);

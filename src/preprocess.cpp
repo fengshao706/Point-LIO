@@ -28,6 +28,7 @@ Preprocess::Preprocess()
   smallp_intersect = 172.5;
   smallp_ratio = 1.2;
   given_offset_time = false;
+  dense_out_enabled = false;
 
   jump_up_limit = cos(jump_up_limit/180*M_PI);
   jump_down_limit = cos(jump_down_limit/180*M_PI);
@@ -44,14 +45,29 @@ void Preprocess::set(bool feat_en, int lid_type, double bld, int pfilt_num)
   point_filter_num = pfilt_num;
 }
 
-void Preprocess::process(const livox_ros_driver2::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
+void Preprocess::process(const livox_ros_driver2::CustomMsg::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out,
+                         PointCloudXYZI::Ptr *pcl_dense_out)
 {  
+  dense_out_enabled = (pcl_dense_out != nullptr);
+  pl_dense.clear();
   avia_handler(msg);
   *pcl_out = pl_surf;
+  if (pcl_dense_out != nullptr)
+  {
+    if (!(*pcl_dense_out))
+    {
+      pcl_dense_out->reset(new PointCloudXYZI());
+    }
+    **pcl_dense_out = pl_dense;
+  }
+  dense_out_enabled = false;
 }
 
-void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out)
+void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointCloudXYZI::Ptr &pcl_out,
+                         PointCloudXYZI::Ptr *pcl_dense_out)
 {
+  dense_out_enabled = (pcl_dense_out != nullptr);
+  pl_dense.clear();
   switch (time_unit)
   {
     case SEC:
@@ -90,6 +106,15 @@ void Preprocess::process(const sensor_msgs::PointCloud2::ConstPtr &msg, PointClo
     break;
   }
   *pcl_out = pl_surf;
+  if (pcl_dense_out != nullptr)
+  {
+    if (!(*pcl_dense_out))
+    {
+      pcl_dense_out->reset(new PointCloudXYZI());
+    }
+    **pcl_dense_out = pl_dense;
+  }
+  dense_out_enabled = false;
 }
 
 void Preprocess::process_cut_frame_livox(const livox_ros_driver2::CustomMsg::ConstPtr &msg,
@@ -323,6 +348,7 @@ void Preprocess::avia_handler(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
 
   pl_corn.reserve(plsize);
   pl_surf.reserve(plsize);
+  if (dense_out_enabled) pl_dense.reserve(plsize);
   pl_full.resize(plsize);
 
   for(int i=0; i<N_SCANS; i++)
@@ -337,6 +363,22 @@ void Preprocess::avia_handler(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
   {
     if((msg->points[i].line < N_SCANS) && ((msg->points[i].tag & 0x30) == 0x10 || (msg->points[i].tag & 0x30) == 0x00))
     {
+      if (dense_out_enabled)
+      {
+        PointType dense_pt;
+        dense_pt.normal_x = 0;
+        dense_pt.normal_y = 0;
+        dense_pt.normal_z = 0;
+        dense_pt.x = msg->points[i].x;
+        dense_pt.y = msg->points[i].y;
+        dense_pt.z = msg->points[i].z;
+        dense_pt.intensity = msg->points[i].reflectivity;
+        dense_pt.curvature = msg->points[i].offset_time / float(1000000);
+        if (!std::isnan(dense_pt.x) && !std::isnan(dense_pt.y) && !std::isnan(dense_pt.z))
+        {
+          pl_dense.points.push_back(dense_pt);
+        }
+      }
       valid_num ++;
       if (valid_num % point_filter_num == 0)
       {
@@ -369,6 +411,7 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
   int plsize = pl_orig.size();
   pl_corn.reserve(plsize);
   pl_surf.reserve(plsize);
+  if (dense_out_enabled) pl_dense.reserve(plsize);
   
   
   double time_stamp = msg->header.stamp.toSec();
@@ -376,13 +419,6 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
   // printf("Pt size = %d, N_SCANS = %d\r\n", plsize, N_SCANS);
   for (int i = 0; i < pl_orig.points.size(); i++)
   {
-    if (i % point_filter_num != 0) continue;
-
-    double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y + pl_orig.points[i].z * pl_orig.points[i].z;
-    
-    if (range < (blind * blind) || range > det_range * det_range || isnan(pl_orig.points[i].x) || isnan(pl_orig.points[i].y) || isnan(pl_orig.points[i].z)) continue;
-    
-    Eigen::Vector3d pt_vec;
     PointType added_pt;
     added_pt.x = pl_orig.points[i].x;
     added_pt.y = pl_orig.points[i].y;
@@ -392,6 +428,17 @@ void Preprocess::oust64_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
     added_pt.normal_y = 0;
     added_pt.normal_z = 0;
     added_pt.curvature = pl_orig.points[i].t * time_unit_scale; // curvature unit: ms
+    bool finite = !std::isnan(added_pt.x) && !std::isnan(added_pt.y) && !std::isnan(added_pt.z);
+    if (dense_out_enabled && finite)
+    {
+      pl_dense.points.push_back(added_pt);
+    }
+
+    if (i % point_filter_num != 0) continue;
+
+    double range = pl_orig.points[i].x * pl_orig.points[i].x + pl_orig.points[i].y * pl_orig.points[i].y + pl_orig.points[i].z * pl_orig.points[i].z;
+
+    if (range < (blind * blind) || range > det_range * det_range || !finite) continue;
 
     pl_surf.points.push_back(added_pt);
   }
@@ -411,6 +458,7 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
     int plsize = pl_orig.points.size();
     if (plsize == 0) return;
     pl_surf.reserve(plsize);
+    if (dense_out_enabled) pl_dense.reserve(plsize);
     
     /*** These variables only works when no point timestamps given ***/
     double omega_l = 0.361 * SCAN_RATE;       // scan angular velocity
@@ -418,6 +466,8 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
     std::vector<double> yaw_fp(N_SCANS, 0.0);      // yaw of first scan point
     std::vector<float> yaw_last(N_SCANS, 0.0);   // yaw of last scan point
     std::vector<float> time_last(N_SCANS, 0.0);  // last offset time
+    std::vector<bool> dense_is_first(N_SCANS,true);
+    std::vector<double> dense_yaw_fp(N_SCANS, 0.0);
     /*****************************************************************/
 
     if (pl_orig.points[plsize - 1].time > 0)
@@ -453,7 +503,37 @@ void Preprocess::velodyne_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
       added_pt.z = pl_orig.points[i].z;
       added_pt.intensity = pl_orig.points[i].intensity;
       added_pt.curvature = pl_orig.points[i].time * time_unit_scale;  // curvature unit: ms // cout<<added_pt.curvature<<endl;
-      if (i % point_filter_num != 0 || std::isnan(added_pt.x) || std::isnan(added_pt.y) || std::isnan(added_pt.z)) continue;
+      if (std::isnan(added_pt.x) || std::isnan(added_pt.y) || std::isnan(added_pt.z)) continue;
+
+      if (dense_out_enabled)
+      {
+        PointType dense_pt = added_pt;
+        if (!given_offset_time)
+        {
+          int layer = 0;
+          double yaw_angle = atan2(dense_pt.y, dense_pt.x) * 57.2957;
+          if (dense_is_first[layer])
+          {
+            dense_yaw_fp[layer] = yaw_angle;
+            dense_is_first[layer] = false;
+            dense_pt.curvature = 0.0;
+          }
+          else
+          {
+            if (yaw_angle < dense_yaw_fp[layer])
+            {
+              dense_pt.curvature = (dense_yaw_fp[layer] - yaw_angle) / omega_l;
+            }
+            else
+            {
+              dense_pt.curvature = (dense_yaw_fp[layer] - yaw_angle + 360.0) / omega_l;
+            }
+          }
+        }
+        pl_dense.points.push_back(dense_pt);
+      }
+
+      if (i % point_filter_num != 0) continue;
 
       if (!given_offset_time)
       {
@@ -516,6 +596,7 @@ void Preprocess::hesai_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
     int plsize = pl_orig.points.size();
     if (plsize == 0) return;
     pl_surf.reserve(plsize);
+    if (dense_out_enabled) pl_dense.reserve(plsize);
     
     /*** These variables only works when no point timestamps given ***/
     double omega_l = 0.361 * SCAN_RATE;       // scan angular velocity
@@ -560,6 +641,7 @@ void Preprocess::hesai_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
       added_pt.z = pl_orig.points[i].z;
       added_pt.intensity = pl_orig.points[i].intensity;
       added_pt.curvature = (pl_orig.points[i].timestamp - time_head) * time_unit_scale;  // curvature unit: ms // cout<<added_pt.curvature<<endl;
+      bool finite = !std::isnan(added_pt.x) && !std::isnan(added_pt.y) && !std::isnan(added_pt.z);
       if (!given_offset_time)
       {
         int layer = pl_orig.points[i].ring;
@@ -573,6 +655,10 @@ void Preprocess::hesai_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
             added_pt.curvature = 0.0;
             yaw_last[layer]=yaw_angle;
             time_last[layer]=added_pt.curvature;
+            if (dense_out_enabled && finite)
+            {
+              pl_dense.points.push_back(added_pt);
+            }
             continue;
         }
 
@@ -590,6 +676,11 @@ void Preprocess::hesai_handler(const sensor_msgs::PointCloud2::ConstPtr &msg)
 
         yaw_last[layer] = yaw_angle;
         time_last[layer]=added_pt.curvature;
+      }
+
+      if (dense_out_enabled && finite)
+      {
+        pl_dense.points.push_back(added_pt);
       }
 
       if (i % point_filter_num == 0 && !std::isnan(added_pt.x) && !std::isnan(added_pt.y) && !std::isnan(added_pt.z))

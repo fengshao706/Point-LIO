@@ -11,6 +11,8 @@
 #include <tf/transform_broadcaster.h>
 #include "li_initialization.h"
 #include <malloc.h>
+#include <algorithm>
+#include <cmath>
 // #include <cv_bridge/cv_bridge.h>
 // #include "matplotlibcpp.h"
 // #include <ros/console.h>
@@ -39,6 +41,16 @@ PointCloudXYZI::Ptr init_feats_world(new PointCloudXYZI());
 std::deque<PointCloudXYZI::Ptr> depth_feats_world;
 pcl::VoxelGrid<PointType> downSizeFilterSurf;
 pcl::VoxelGrid<PointType> downSizeFilterMap;
+
+struct PoseSample
+{
+    double t;
+    Eigen::Matrix3d R;
+    Eigen::Vector3d p;
+    Eigen::Matrix3d R_LI;
+    Eigen::Vector3d t_LI;
+};
+std::vector<PoseSample> scan_pose_traj;
 
 V3D euler_cur;
 
@@ -89,6 +101,137 @@ inline void dump_lio_state_to_log(FILE *fp)
     }
     fprintf(fp, "\r\n");  
     fflush(fp);
+}
+
+inline void recordDensePose(double t)
+{
+    PoseSample sample;
+    sample.t = t;
+    if (!use_imu_as_input)
+    {
+        sample.R = kf_output.x_.rot;
+        sample.p = kf_output.x_.pos;
+        if (extrinsic_est_en)
+        {
+            sample.R_LI = kf_output.x_.offset_R_L_I;
+            sample.t_LI = kf_output.x_.offset_T_L_I;
+        }
+        else
+        {
+            sample.R_LI = Lidar_R_wrt_IMU;
+            sample.t_LI = Lidar_T_wrt_IMU;
+        }
+    }
+    else
+    {
+        sample.R = kf_input.x_.rot;
+        sample.p = kf_input.x_.pos;
+        if (extrinsic_est_en)
+        {
+            sample.R_LI = kf_input.x_.offset_R_L_I;
+            sample.t_LI = kf_input.x_.offset_T_L_I;
+        }
+        else
+        {
+            sample.R_LI = Lidar_R_wrt_IMU;
+            sample.t_LI = Lidar_T_wrt_IMU;
+        }
+    }
+    scan_pose_traj.push_back(sample);
+}
+
+Eigen::Matrix3d interpolateDenseRotation(const Eigen::Matrix3d &r0, const Eigen::Matrix3d &r1, double alpha)
+{
+    if (alpha <= 0.0) return r0;
+    if (alpha >= 1.0) return r1;
+    Eigen::Quaterniond q0(r0);
+    Eigen::Quaterniond q1(r1);
+    return q0.slerp(alpha, q1).toRotationMatrix();
+}
+
+PointCloudXYZI::Ptr undistortDenseCloud(const PointCloudXYZI::Ptr &dense,
+                                        double lidar_beg_time,
+                                        const std::vector<PoseSample> &traj)
+{
+    if (!dense || dense->points.empty() || traj.empty()) return nullptr;
+
+    PointCloudXYZI::Ptr out(new PointCloudXYZI());
+    out->points.reserve(dense->points.size());
+
+    for (const auto &pt : dense->points)
+    {
+        double offset_ms = std::isfinite(pt.curvature) ? pt.curvature : 0.0;
+        double t = lidar_beg_time + offset_ms / 1000.0;
+        auto it = std::lower_bound(traj.begin(), traj.end(), t,
+            [](const PoseSample &s, double value) { return s.t < value; });
+
+        const PoseSample *a = nullptr;
+        const PoseSample *b = nullptr;
+        double alpha = 0.0;
+        if (it == traj.begin())
+        {
+            a = b = &traj.front();
+        }
+        else if (it == traj.end())
+        {
+            a = b = &traj.back();
+        }
+        else
+        {
+            b = &(*it);
+            a = &(*(it - 1));
+            double dt = b->t - a->t;
+            alpha = dt > 1e-12 ? (t - a->t) / dt : 0.0;
+            if (alpha < 0.0) alpha = 0.0;
+            if (alpha > 1.0) alpha = 1.0;
+        }
+
+        Eigen::Matrix3d R, R_LI;
+        Eigen::Vector3d p, t_LI;
+        if (a == b)
+        {
+            R = a->R;
+            p = a->p;
+            R_LI = a->R_LI;
+            t_LI = a->t_LI;
+        }
+        else
+        {
+            R = interpolateDenseRotation(a->R, b->R, alpha);
+            p = (1.0 - alpha) * a->p + alpha * b->p;
+            R_LI = interpolateDenseRotation(a->R_LI, b->R_LI, alpha);
+            t_LI = (1.0 - alpha) * a->t_LI + alpha * b->t_LI;
+        }
+
+        Eigen::Vector3d p_lidar(pt.x, pt.y, pt.z);
+        Eigen::Vector3d p_world = R * (R_LI * p_lidar + t_LI) + p;
+
+        PointType op;
+        op.x = static_cast<float>(p_world(0));
+        op.y = static_cast<float>(p_world(1));
+        op.z = static_cast<float>(p_world(2));
+        op.intensity = pt.intensity;
+        op.curvature = 0;
+        op.normal_x = 0;
+        op.normal_y = 0;
+        op.normal_z = 0;
+        out->points.push_back(op);
+    }
+
+    out->width = out->points.size();
+    out->height = 1;
+    out->is_dense = true;
+    return out;
+}
+
+void publish_frame_dense(const ros::Publisher &pub, const PointCloudXYZI::Ptr &cloud, double stamp)
+{
+    if (!cloud || cloud->points.empty()) return;
+    sensor_msgs::PointCloud2 laserCloudmsg;
+    pcl::toROSMsg(*cloud, laserCloudmsg);
+    laserCloudmsg.header.stamp = ros::Time().fromSec(stamp);
+    laserCloudmsg.header.frame_id = "camera_init";
+    pub.publish(laserCloudmsg);
 }
 
 void pointBodyLidarToIMU(PointType const * const pi, PointType * const po)
@@ -388,6 +531,11 @@ int main(int argc, char** argv)
             ("/aft_mapped_to_init", 1000);
     ros::Publisher pubPath          = nh.advertise<nav_msgs::Path> 
             ("/path", 1000);
+    ros::Publisher pubLaserCloudDense;
+    if (dense_cloud_pub_en)
+    {
+        pubLaserCloudDense = nh.advertise<sensor_msgs::PointCloud2>(dense_cloud_topic, 1);
+    }
     // ros::Publisher plane_pub = nh.advertise<visualization_msgs::Marker>
             // ("/planner_normal", 1000);
 //------------------------------------------------------------------------------------------------------
@@ -405,6 +553,9 @@ int main(int argc, char** argv)
                 ROS_WARN("reset when rosbag play back");
                 p_imu->Reset();
                 feats_undistort.reset(new PointCloudXYZI());
+                clearDenseBuffer();
+                Measures.dense_lidar.reset();
+                scan_pose_traj.clear();
                 if (use_imu_as_input)
                 {
                     // state_in = kf_input.get_x();
@@ -426,6 +577,10 @@ int main(int argc, char** argv)
                     ivox_.reset(new IVoxType(ivox_options_));
                 }
             }
+
+            scan_pose_traj.clear();
+            PointCloudXYZI::Ptr dense_current = Measures.dense_lidar;
+            Measures.dense_lidar.reset();
 
             if (flg_first_scan)
             {
@@ -495,6 +650,7 @@ int main(int argc, char** argv)
             {
                 time_seq = time_compressing<int>(feats_down_body);
                 feats_down_size = feats_down_body->points.size();
+                scan_pose_traj.reserve(time_seq.size());
             }
 
             if (!p_imu->after_imu_init_) // !p_imu->UseLIInit && 
@@ -700,7 +856,9 @@ int main(int argc, char** argv)
                         idx += time_seq[k];
                         continue;
                     }
-                    if (!kf_output.update_iterated_dyn_share_modified()) 
+                    bool dense_update_ok = kf_output.update_iterated_dyn_share_modified();
+                    recordDensePose(time_current);
+                    if (!dense_update_ok)
                     {
                         idx = idx+time_seq[k];
                         continue;
@@ -892,7 +1050,9 @@ int main(int argc, char** argv)
                         idx += time_seq[k];
                         continue;
                     }
-                    if (!kf_input.update_iterated_dyn_share_modified()) 
+                    bool dense_update_ok = kf_input.update_iterated_dyn_share_modified();
+                    recordDensePose(time_current);
+                    if (!dense_update_ok)
                     {
                         idx = idx+time_seq[k];
                         continue;
@@ -1020,6 +1180,14 @@ int main(int argc, char** argv)
             if (path_en)                         publish_path(pubPath);
             if (scan_pub_en || pcd_save_en)      publish_frame_world(pubLaserCloudFullRes);
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFullRes_body);
+            if (dense_cloud_pub_en && dense_current && init_map && !scan_pose_traj.empty() && !flg_reset)
+            {
+                PointCloudXYZI::Ptr dense_world = undistortDenseCloud(dense_current, Measures.lidar_beg_time, scan_pose_traj);
+                if (dense_world)
+                {
+                    publish_frame_dense(pubLaserCloudDense, dense_world, lidar_end_time);
+                }
+            }
             
             /*** Debug variables Logging ***/
             if (runtime_pos_log)

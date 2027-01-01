@@ -26,11 +26,23 @@ extern sensor_msgs::Imu imu_last, imu_next;
 extern PointCloudXYZI::Ptr  ptr_con;
 extern double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot11[MAXN];
 
+struct DenseCloudFrame
+{
+    PointCloudXYZI::Ptr cloud;
+    double stamp;
+};
+extern std::deque<DenseCloudFrame> dense_buffer;
+extern std::mutex mtx_dense_buffer;
+extern PointCloudXYZI::Ptr ptr_con_dense;
+
 // extern sensor_msgs::Imu::ConstPtr imu_last_ptr;
 
 void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg); 
 void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg); 
 void imu_cbk(const sensor_msgs::Imu::ConstPtr &msg_in); 
 bool sync_packages(MeasureGroup &meas);
+void pushDenseCloud(const PointCloudXYZI::Ptr &cloud, double stamp);
+void clearDenseBuffer();
+void attachDenseCloud(MeasureGroup &meas);
 
 // #endif

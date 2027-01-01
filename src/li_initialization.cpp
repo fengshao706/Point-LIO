@@ -1,4 +1,5 @@
 #include "li_initialization.h"
+#include <cmath>
 bool data_accum_finished = false, data_accum_start = false, online_calib_finish = false, refine_print = false;
 int frame_num_init = 0;
 double time_lag_IMU_wtr_lidar = 0.0, move_start_time = 0.0, online_calib_starts_time = 0.0; //, mean_acc_norm = 9.81;
@@ -11,6 +12,7 @@ mutex mtx_buffer;
 sensor_msgs::Imu imu_last, imu_next;
 // sensor_msgs::Imu::ConstPtr imu_last_ptr;
 PointCloudXYZI::Ptr  ptr_con(new PointCloudXYZI());
+PointCloudXYZI::Ptr  ptr_con_dense(new PointCloudXYZI());
 double T1[MAXN], s_plot[MAXN], s_plot2[MAXN], s_plot3[MAXN], s_plot11[MAXN];
 
 condition_variable sig_buffer;
@@ -21,6 +23,46 @@ bool lidar_pushed = false, imu_pushed = false;
 std::deque<PointCloudXYZI::Ptr>  lidar_buffer;
 std::deque<double>               time_buffer;
 std::deque<sensor_msgs::Imu::Ptr> imu_deque;
+std::deque<DenseCloudFrame>       dense_buffer;
+std::mutex                        mtx_dense_buffer;
+
+void clearDenseBuffer()
+{
+    std::lock_guard<std::mutex> lock(mtx_dense_buffer);
+    dense_buffer.clear();
+}
+
+void pushDenseCloud(const PointCloudXYZI::Ptr &cloud, double stamp)
+{
+    if (!cloud || cloud->points.empty()) return;
+    std::lock_guard<std::mutex> lock(mtx_dense_buffer);
+    while (static_cast<int>(dense_buffer.size()) >= dense_cloud_queue_size)
+    {
+        ROS_WARN_THROTTLE(1.0, "Dense cloud queue full (%d), dropping oldest frame", dense_cloud_queue_size);
+        dense_buffer.pop_front();
+    }
+    DenseCloudFrame frame;
+    frame.cloud = cloud;
+    frame.stamp = stamp;
+    dense_buffer.push_back(frame);
+}
+
+void attachDenseCloud(MeasureGroup &meas)
+{
+    std::lock_guard<std::mutex> lock(mtx_dense_buffer);
+    meas.dense_lidar.reset();
+    if (dense_buffer.empty()) return;
+    const double eps = 1e-6;
+    while (!dense_buffer.empty() && dense_buffer.front().stamp < meas.lidar_beg_time - eps)
+    {
+        dense_buffer.pop_front();
+    }
+    if (!dense_buffer.empty() && std::fabs(dense_buffer.front().stamp - meas.lidar_beg_time) <= eps)
+    {
+        meas.dense_lidar = dense_buffer.front().cloud;
+        dense_buffer.pop_front();
+    }
+}
 
 void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg) 
 {
@@ -30,6 +72,8 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
     if (msg->header.stamp.toSec() < last_timestamp_lidar)
     {
         ROS_ERROR("lidar loop back, clear buffer");
+        clearDenseBuffer();
+        ptr_con_dense->clear();
         // lidar_buffer.shrink_to_fit();
 
         // mtx_buffer.unlock();
@@ -59,7 +103,16 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
     else
     {
     PointCloudXYZI::Ptr  ptr(new PointCloudXYZI(20000,1));
-    p_pre->process(msg, ptr);
+    PointCloudXYZI::Ptr  dense_ptr;
+    if (dense_cloud_pub_en && !cut_frame)
+    {
+        dense_ptr.reset(new PointCloudXYZI());
+        p_pre->process(msg, ptr, &dense_ptr);
+    }
+    else
+    {
+        p_pre->process(msg, ptr);
+    }
     if (con_frame)
     {
         if (frame_ct == 0)
@@ -73,6 +126,14 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
                 ptr->points[i].curvature += (last_timestamp_lidar - time_con) * 1000;
                 ptr_con->push_back(ptr->points[i]);
             }
+            if (dense_cloud_pub_en && dense_ptr)
+            {
+                for (int i = 0; i < dense_ptr->size(); i++)
+                {
+                    dense_ptr->points[i].curvature += (last_timestamp_lidar - time_con) * 1000;
+                    ptr_con_dense->push_back(dense_ptr->points[i]);
+                }
+            }
             frame_ct ++;
         }
         else
@@ -83,7 +144,14 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
             lidar_buffer.push_back(ptr_con_i);
             double time_con_i = time_con;
             time_buffer.push_back(time_con_i);
+            if (dense_cloud_pub_en && !ptr_con_dense->points.empty())
+            {
+                PointCloudXYZI::Ptr ptr_con_dense_i(new PointCloudXYZI());
+                *ptr_con_dense_i = *ptr_con_dense;
+                pushDenseCloud(ptr_con_dense_i, time_con_i);
+            }
             ptr_con->clear();
+            ptr_con_dense->clear();
             frame_ct = 0;
         }
     }
@@ -93,6 +161,10 @@ void standard_pcl_cbk(const sensor_msgs::PointCloud2::ConstPtr &msg)
         {
             lidar_buffer.emplace_back(ptr);
             time_buffer.emplace_back(msg->header.stamp.toSec());
+            if (dense_cloud_pub_en && dense_ptr && dense_ptr->points.size() > 0)
+            {
+                pushDenseCloud(dense_ptr, msg->header.stamp.toSec());
+            }
         }
     }
     }
@@ -109,6 +181,8 @@ void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
     if (msg->header.stamp.toSec() < last_timestamp_lidar)
     {
         ROS_ERROR("lidar loop back, clear buffer");
+        clearDenseBuffer();
+        ptr_con_dense->clear();
 
         // mtx_buffer.unlock();
         // sig_buffer.notify_all();
@@ -138,7 +212,16 @@ void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
     else
     {
     PointCloudXYZI::Ptr  ptr(new PointCloudXYZI(10000,1));
-    p_pre->process(msg, ptr); 
+    PointCloudXYZI::Ptr  dense_ptr;
+    if (dense_cloud_pub_en && !cut_frame)
+    {
+        dense_ptr.reset(new PointCloudXYZI());
+        p_pre->process(msg, ptr, &dense_ptr);
+    }
+    else
+    {
+        p_pre->process(msg, ptr);
+    }
     if (con_frame)
     {
         if (frame_ct == 0)
@@ -152,6 +235,14 @@ void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
                 ptr->points[i].curvature += (last_timestamp_lidar - time_con) * 1000;
                 ptr_con->push_back(ptr->points[i]);
             }
+            if (dense_cloud_pub_en && dense_ptr)
+            {
+                for (int i = 0; i < dense_ptr->size(); i++)
+                {
+                    dense_ptr->points[i].curvature += (last_timestamp_lidar - time_con) * 1000;
+                    ptr_con_dense->push_back(dense_ptr->points[i]);
+                }
+            }
             frame_ct ++;
         }
         else
@@ -162,7 +253,14 @@ void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
             double time_con_i = time_con;
             lidar_buffer.push_back(ptr_con_i);
             time_buffer.push_back(time_con_i);
+            if (dense_cloud_pub_en && !ptr_con_dense->points.empty())
+            {
+                PointCloudXYZI::Ptr ptr_con_dense_i(new PointCloudXYZI());
+                *ptr_con_dense_i = *ptr_con_dense;
+                pushDenseCloud(ptr_con_dense_i, time_con_i);
+            }
             ptr_con->clear();
+            ptr_con_dense->clear();
             frame_ct = 0;
         }
     }
@@ -172,6 +270,10 @@ void livox_pcl_cbk(const livox_ros_driver2::CustomMsg::ConstPtr &msg)
         {
             lidar_buffer.emplace_back(ptr);
             time_buffer.emplace_back(msg->header.stamp.toSec());
+            if (dense_cloud_pub_en && dense_ptr && dense_ptr->points.size() > 0)
+            {
+                pushDenseCloud(dense_ptr, msg->header.stamp.toSec());
+            }
         }
     }
     }
@@ -243,6 +345,7 @@ bool sync_packages(MeasureGroup &meas)
                 lidar_pushed = true;
             }
             
+            attachDenseCloud(meas);
             time_buffer.pop_front();
             lidar_buffer.pop_front();
             lidar_pushed = false;
@@ -345,6 +448,7 @@ bool sync_packages(MeasureGroup &meas)
         imu_pushed = true;
     }
 
+    attachDenseCloud(meas);
     lidar_buffer.pop_front();
     time_buffer.pop_front();
     lidar_pushed = false;

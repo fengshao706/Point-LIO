@@ -229,7 +229,7 @@ struct IVoxNodePhc<PointT, dim>::PhcCube {
 
     PhcCube(uint32_t index, const PointT& pt) { mean.add(pt); }
 
-    void AddPoint(PointT& pt) { mean.add(pt); }
+    void AddPoint(const PointT& pt) { mean.add(pt); }
 
     PointT GetPoint() const {
         PointT pt;

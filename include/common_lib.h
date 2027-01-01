@@ -117,10 +117,12 @@ struct MeasureGroup     // Lidar data and imu dates for the curent process
         lidar_beg_time = 0.0;
         lidar_last_time = 0.0;
         this->lidar.reset(new PointCloudXYZI());
+        this->dense_lidar.reset();
     };
     double lidar_beg_time;
     double lidar_last_time;
     PointCloudXYZI::Ptr lidar;
+    PointCloudXYZI::Ptr dense_lidar;
     deque<sensor_msgs::Imu::ConstPtr> imu;
 };
 
